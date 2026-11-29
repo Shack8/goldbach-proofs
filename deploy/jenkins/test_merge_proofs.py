@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
-from merge_proofs import REPO, SkipMerge, drain, git_blob, merge, prune_snapshots
+from merge_proofs import MainView, REPO, SkipMerge, drain, git_blob, merge, prune_snapshots
 
 
 class MergeProofTests(unittest.TestCase):
@@ -91,6 +91,50 @@ class MergeProofTests(unittest.TestCase):
                 with patch("merge_proofs.pull_request", return_value=pr), self.assertRaises(SkipMerge):
                     merge(app, 55, self.head, self.record, self.base)
                 self.assertTrue(all(call.args[0] == "GET" for call in app.request.call_args_list))
+
+
+    def test_shared_main_view_fetches_the_tree_once_and_refreshes_on_foreign_advance(self):
+        app = Mock()
+        same = {"object": {"sha": "4" * 40}}
+        moved = {"object": {"sha": "9" * 40}}
+        app.request.side_effect = [
+            [{"filename": self.file, "status": "added"}], same,          # merge 1: files, view load
+            [{"filename": self.file, "status": "added"}], same,          # merge 2: files, ref unchanged
+            [{"filename": self.file, "status": "added"}], moved, moved,  # merge 3: files, moved, reload
+        ]
+        view = MainView(app)
+        with patch("merge_proofs.pull_request", return_value=self.pr), \
+             patch("merge_proofs.revision_tree", return_value={}) as tree, \
+             patch("merge_proofs.verify_dependency"), \
+             patch("merge_proofs.proven_content", return_value=self.proof):
+            for number in (55, 56, 57):
+                merge(app, number, self.head, self.record, self.base, dry_run=True, view=view)
+        # One fetch for the first merge and one after the foreign advance, not one per merge.
+        self.assertEqual(tree.call_count, 2)
+        self.assertEqual(view.revision, "9" * 40)
+
+    def test_shared_main_view_marks_merged_paths_as_present(self):
+        app = Mock()
+        app.request.side_effect = [
+            [{"filename": self.file, "status": "added"}],
+            {"object": {"sha": "4" * 40}}, {"object": {"sha": "4" * 40}},
+            {"merged": True, "sha": self.merged},
+            [{"filename": self.file, "status": "added"}], {"object": {"sha": self.merged}},
+        ]
+        view = MainView(app)
+        with patch("merge_proofs.pull_request", return_value=self.pr | {"mergeable": None}), \
+             patch("merge_proofs.revision_tree", return_value={}), \
+             patch("merge_proofs.verify_dependency"), \
+             patch("merge_proofs.metadata", return_value={"sha": git_blob(self.proof)}), \
+             patch("merge_proofs.proven_content", return_value=self.proof):
+            merge(app, 55, self.head, self.record, self.base, view=view)
+        self.assertEqual(view.revision, self.merged)
+        self.assertIn(self.file, view.entries)
+        with patch("merge_proofs.pull_request", return_value=self.pr), \
+             patch("merge_proofs.revision_tree", return_value={}) as tree, \
+             self.assertRaisesRegex(SkipMerge, "already exists on main"):
+            merge(app, 56, self.head, self.record, self.base, dry_run=True, view=view)
+        tree.assert_not_called()
 
     def test_only_delivered_official_success_enters_queue_once(self):
         db = sqlite3.connect(":memory:")

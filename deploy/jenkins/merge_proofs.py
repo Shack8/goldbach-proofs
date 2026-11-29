@@ -160,15 +160,51 @@ def publish_main_check(app, commit_sha, record):
         return None
 
 
-def merge_private(app, submission_id, record, base, submissions_dir, *, dry_run=False):
+class MainView:
+    """main's revision and tree, reused across the merges of one drain.
+
+    A merge only adds its own proof path, so the fetched tree stays valid for the next
+    merge; the paths this drain added are tracked here. Reading main's ref before each
+    merge still detects a foreign advance, and only then is the tree fetched again.
+    """
+
+    def __init__(self, app):
+        self.app = app
+        self.revision = None
+        self.entries = None
+        self.added = {}
+
+    def load(self):
+        self.revision = self.app.request("GET", f"{REPO}/git/ref/heads/main")["object"]["sha"]
+        self.entries = dict(revision_tree(self.app, self.revision))
+        self.added = {}
+
+    def resolve(self):
+        if (self.entries is None
+                or self.app.request("GET", f"{REPO}/git/ref/heads/main")["object"]["sha"] != self.revision):
+            self.load()
+        return self
+
+    def record(self, revision, path, content):
+        entry = {"type": "blob", "mode": "100644", "sha": git_blob(content), "size": len(content)}
+        self.revision = revision
+        self.added[path] = entry
+        self.entries[path] = entry
+
+
+def merge_private(app, submission_id, record, base, submissions_dir, *, dry_run=False, view=None):
     if record["verdict"] != "ACCEPTED" or record.get("head_sha") != submission_id:
         raise SkipMerge("No official ACCEPTED verdict for this submission")
     path, module = resolve_record_target(record, base)
     hashes = manifest_hashes(record, module)
     expected_sha256 = hashes.pop(module)
 
-    main_sha = app.request("GET", f"{REPO}/git/ref/heads/main")["object"]["sha"]
-    tree = revision_tree(app, main_sha)
+    if view is None:
+        main_sha = app.request("GET", f"{REPO}/git/ref/heads/main")["object"]["sha"]
+        tree = revision_tree(app, main_sha)
+    else:
+        view.resolve()
+        main_sha, tree = view.revision, view.entries
     if path in tree:
         existing_entry = tree[path]
         if existing_entry.get("type") == "blob" and existing_entry.get("mode") == "100644":
@@ -217,8 +253,12 @@ def merge_private(app, submission_id, record, base, submissions_dir, *, dry_run=
     committed_sha = None
     for attempt in range(3):
         if attempt > 0:
-            main_sha = app.request("GET", f"{REPO}/git/ref/heads/main")["object"]["sha"]
-            tree = revision_tree(app, main_sha)
+            if view is None:
+                main_sha = app.request("GET", f"{REPO}/git/ref/heads/main")["object"]["sha"]
+                tree = revision_tree(app, main_sha)
+            else:
+                view.load()
+                main_sha, tree = view.revision, view.entries
             if path in tree:
                 raise SkipMerge("The registered proof path already exists on main")
             for name in TRUST_FILES:
@@ -256,10 +296,12 @@ def merge_private(app, submission_id, record, base, submissions_dir, *, dry_run=
         raise ValueError("Failed to advance main with verified proof commit")
     if metadata(app, path, committed_sha)["sha"] != git_blob(content):
         raise ValueError("GitHub commit on main did not preserve the verified source")
+    if view is not None:
+        view.record(committed_sha, path, content)
     return committed_sha, path, content
 
 
-def merge(app, number, head, record, base, *, dry_run=False):
+def merge(app, number, head, record, base, *, dry_run=False, view=None):
     if record["verdict"] != "ACCEPTED" or record["head_sha"] != head:
         raise SkipMerge("No official ACCEPTED verdict for this revision")
     path, module = resolve_record_target(record, base)
@@ -286,8 +328,12 @@ def merge(app, number, head, record, base, *, dry_run=False):
             or files[0]["status"] != "added"):
         raise SkipMerge("The pull request must add only the registered Lean file")
     # GitHub can keep the PR's base SHA at the historical branch point.
-    base_revision = app.request("GET", f"{REPO}/git/ref/heads/main")["object"]["sha"]
-    tree = revision_tree(app, base_revision)
+    if view is None:
+        base_revision = app.request("GET", f"{REPO}/git/ref/heads/main")["object"]["sha"]
+        tree = revision_tree(app, base_revision)
+    else:
+        view.resolve()
+        base_revision, tree = view.revision, view.entries
     if path in tree:
         raise SkipMerge("The registered proof path already exists on main")
     if pr["mergeable"] is False:
@@ -311,6 +357,8 @@ def merge(app, number, head, record, base, *, dry_run=False):
         raise ValueError("GitHub did not merge the exact verified revision")
     if metadata(app, path, result["sha"])["sha"] != git_blob(content):
         raise ValueError("GitHub merge did not preserve the verified source")
+    if view is not None:
+        view.record(result["sha"], path, content)
     return result["sha"], path, content
 
 
@@ -412,6 +460,7 @@ def drain(db, app, store, first_job_id, *, dry_run=False, submissions_dir=None, 
     db.execute("""CREATE TABLE IF NOT EXISTS proof_merges (
         job_id INTEGER PRIMARY KEY, state TEXT NOT NULL, revision TEXT,
         attempts INTEGER NOT NULL, retry_at INTEGER NOT NULL)""")
+    view = MainView(app)
     for job_id, pr, head, payload, attempts in eligible(db, first_job_id):
         revision, retry_at = None, 0
         record = json.loads(payload)
@@ -419,7 +468,7 @@ def drain(db, app, store, first_job_id, *, dry_run=False, submissions_dir=None, 
             base = (store / "current").resolve(strict=True)
             if pr == 0:
                 revision, path, content = merge_private(
-                    app, head, record, base, submissions_dir, dry_run=dry_run,
+                    app, head, record, base, submissions_dir, dry_run=dry_run, view=view,
                 )
                 if dry_run:
                     print(f"Submission {head} verified for publish: {path}", flush=True)
@@ -440,7 +489,7 @@ def drain(db, app, store, first_job_id, *, dry_run=False, submissions_dir=None, 
                 state = "merged"
                 logging.info("Private submission %s proof source published at %s", head, revision)
             else:
-                revision, path, content = merge(app, pr, head, record, base, dry_run=dry_run)
+                revision, path, content = merge(app, pr, head, record, base, dry_run=dry_run, view=view)
                 if dry_run:
                     print(f"PR {pr} verified for merge: {path}", flush=True)
                     continue
@@ -515,7 +564,7 @@ def main():
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     permissions = {"contents": "read", "pull_requests": "read"} if args.dry_run else CONTENTS_WRITE
-    app = GitHubApp(args.private_key, permissions=permissions, request_interval=0.35)
+    app = GitHubApp(args.private_key, permissions=permissions, request_interval=0.15)
     if not args.dry_run:
         installation = app.app_request("GET", f"/app/installations/{INSTALLATION_ID}")
         if installation["permissions"].get("contents") != "write":
@@ -524,7 +573,7 @@ def main():
         if installation["permissions"].get("checks") != "write":
             app = GitHubApp(args.private_key, permissions={
                 "contents": "write", "pull_requests": "read",
-            }, request_interval=0.35)
+            }, request_interval=0.15)
     submissions_dir = Path(os.environ.get(
         "GOLDBACH_SUBMISSIONS_DIR",
         str(args.database.resolve().with_name("submissions")),
