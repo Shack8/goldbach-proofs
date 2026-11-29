@@ -26,7 +26,7 @@ COMMENT_COMMAND = re.compile(r"/goldbach-check (L-[a-z0-9]+(?:-[a-z0-9]+)*)")
 BUNDLE_TRIGGER = re.compile(r"bundle:(?:fast|slow):([0-9a-f]{40})")
 # A maintainer queues this trigger after a trusted-baseline change. The desk still has to
 # list the finished run in goldbach_baseline_replays before it authorizes the new run.
-BASELINE_REPLAY = re.compile(r"baseline-replay:(\d+):(L-[a-z0-9]+(?:-[a-z0-9]+)*)")
+BASELINE_REPLAY = re.compile(r"baseline-replay:(\d+):(L-[a-z0-9]+(?:-[a-z0-9]+)*)(?::(\d+))?")
 BYPASSED_GUARD_PATTERNS = (
     re.compile(r'^line \d+: ".*" is not allowed in a proof file\b'),
     re.compile(r'^line \d+: the word "import" after the import lines\b'),

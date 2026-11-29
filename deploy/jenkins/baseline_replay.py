@@ -168,7 +168,13 @@ def main():
             if reason:
                 skipped.append({**item, "skip": reason})
                 continue
-            item["trigger"] = f"baseline-replay:{item['run_id']}:{item['gap']}"
+            # ci_jobs is unique per (kind, sha, pr, trigger): a failed replay needs a new attempt.
+            prefix = f"baseline-replay:{item['run_id']}:{item['gap']}"
+            attempt = db.execute(
+                "SELECT count(*) FROM ci_jobs WHERE kind='authoritative' AND sha=? AND pr=?"
+                " AND (trigger=? OR trigger LIKE ?)",
+                (item["head"], item["pr"], prefix, prefix + ":%")).fetchone()[0] + 1
+            item["trigger"] = f"{prefix}:{attempt}"
             planned.append(item)
 
         if args.enqueue:
