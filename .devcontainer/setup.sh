@@ -51,6 +51,15 @@ lake exe cache get
 
 echo "== 5/5 编译基础库自检 =="
 lake build ResearchSupport
+{
+  echo "lean=$(lake env lean --version 2>&1 | head -1)"
+  echo "mathlib_commit=fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+  echo "research_support_build=ok"
+  echo "ready_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+} > "${WORK}/.codespace-ready.txt"
+echo
+echo "就绪标记：${WORK}/.codespace-ready.txt"
+cat "${WORK}/.codespace-ready.txt"
 echo
 echo "就绪。常用命令："
 echo "  cd ${WORK}"
