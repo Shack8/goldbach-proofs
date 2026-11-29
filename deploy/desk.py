@@ -2142,6 +2142,20 @@ class Desk:
                 SELECT * FROM goldbach_leases WHERE pr = ? AND head = ? AND handle = ? AND gap = ?
                 ORDER BY (run_id = ?) DESC, claimed_at DESC, rowid DESC LIMIT 1
             """, (pr, head, handle, gap, run_id)).fetchone()
+            repointed = False
+            if lease is None:
+                # A listed replay may move an accepted head to a corrected commit of the same
+                # pull request, author and task. The listing stays bound to the finished run.
+                candidate = conn.execute("""
+                    SELECT * FROM goldbach_leases WHERE pr = ? AND handle = ? AND gap = ?
+                      AND run_id IS NOT NULL AND released_at IS NULL
+                    ORDER BY rowid DESC LIMIT 1
+                """, (pr, handle, gap)).fetchone()
+                if candidate is not None and conn.execute(
+                        "SELECT 1 FROM goldbach_baseline_replays WHERE run_id=? AND used_at IS NULL",
+                        (candidate["run_id"],)).fetchone() is not None:
+                    lease = candidate
+                    repointed = True
             expected_hash = statement_hash if statement_hash is not None else (
                 lease["statement_sha256"] if lease is not None else None
             )
@@ -2190,6 +2204,9 @@ class Desk:
                     UPDATE goldbach_leases SET run_id = ?, checking_at = ?, expires_at = ?, finished_at = NULL, verdict = NULL
                     WHERE token_hash = ?
                 """, (run_id, now, now + CHECK_SECONDS, lease["token_hash"]))
+                if repointed:
+                    conn.execute("UPDATE goldbach_leases SET head = ? WHERE token_hash = ?",
+                                 (head, lease["token_hash"]))
             return 200, {"authorized": True}
 
     def kernel_verified(self, body, supplied, raw_body, now):

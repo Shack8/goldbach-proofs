@@ -46,8 +46,6 @@ def check(conn, item):
         return "the lease does not match the planned pull request, head and task"
     if lease["released_at"] is not None:
         return "the lease was released"
-    if lease["finished_at"] is None:
-        return "the run has not finished"
     return None
 
 

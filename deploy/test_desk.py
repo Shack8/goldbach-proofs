@@ -724,6 +724,48 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(self.desk.progress()[0], 1)
         self.assertEqual(self.lease()["verdict"], "REJECTED")
 
+
+    def test_listed_replay_may_move_an_accepted_head_to_a_corrected_commit(self):
+        token = self.claim(handle="Alice")
+        self.assertEqual(self.submit(token)[0], 200)
+        self.assertEqual(self.request("authorize", self.authorization(), sign=True)[0], 200)
+        self.record(102, GAPS[0]["id"], "ACCEPTED")
+        corrected = "b" * 40
+
+        # Without a listing the corrected head is not a registered submission.
+        self.assertEqual(self.request("authorize", self.authorization(head=corrected, run_id=103), sign=True),
+                         (409, {"error": "no_matching_submission"}))
+
+        self.allow_replay(102)
+        self.assertEqual(self.request("authorize", self.authorization(head=corrected, run_id=103), sign=True),
+                         (200, {"authorized": True}))
+        lease = self.lease(head=corrected)
+        self.assertEqual((lease["head"], lease["run_id"], lease["verdict"], lease["finished_at"]),
+                         (corrected, 103, None, None))
+        with self.desk.transaction() as conn:
+            row = conn.execute("SELECT used_at, used_run FROM goldbach_baseline_replays WHERE run_id=102").fetchone()
+        self.assertEqual((row["used_at"], row["used_run"]), (START, 103))
+        # The old head no longer has a lease row to authorize.
+        self.assertEqual(self.request("authorize", self.authorization(run_id=104), sign=True),
+                         (409, {"error": "no_matching_submission"}))
+
+    def test_repoint_needs_the_same_pull_request_author_and_task(self):
+        token = self.claim(handle="Alice")
+        self.assertEqual(self.submit(token)[0], 200)
+        self.assertEqual(self.request("authorize", self.authorization(), sign=True)[0], 200)
+        self.record(102, GAPS[0]["id"], "ACCEPTED")
+        self.allow_replay(102)
+        corrected = "b" * 40
+        for changes in ({"pr": 9}, {"handle": "Bob"}, {"gap": GAPS[1]["id"]}):
+            with self.subTest(changes=changes):
+                self.assertEqual(
+                    self.request("authorize", self.authorization(head=corrected, run_id=103, **changes),
+                                 sign=True),
+                    (409, {"error": "no_matching_submission"}))
+        with self.desk.transaction() as conn:
+            row = conn.execute("SELECT used_at FROM goldbach_baseline_replays WHERE run_id=102").fetchone()
+        self.assertIsNone(row["used_at"])
+
     def test_unlisted_or_foreign_run_cannot_use_the_replay_path(self):
         token = self.claim(handle="Alice")
         self.assertEqual(self.submit(token)[0], 200)
