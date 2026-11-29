@@ -12,11 +12,14 @@ Run this on the CI host, against the routed-jobs database:
 
 Without `--enqueue` it only writes the plan. With `--enqueue` it queues one authoritative job
 per planned head, using the `baseline-replay:<finished run>:<gap>` trigger that
-`formal_proof.judge` understands.
+`formal_proof.judge` understands. Use `--only-pr` to rehearse a few pull requests first.
 
 The desk authorizes a replayed run only when its finished run is listed in
 `goldbach_baseline_replays`, so feed the same plan to `deploy/allow_baseline_replay.py` on
 the desk host before the queued jobs reach the runner.
+
+GitHub calls stay minimal: one tree read and one GraphQL query per hundred candidates. The
+whole CI shares one App installation token, so per-pull-request REST calls exhaust it.
 """
 
 import argparse
@@ -28,22 +31,8 @@ from pathlib import Path
 
 from event_jobs import initialize
 from github_app import GitHubApp
-from github_revision import REPO, SHA, pull_request
+from github_revision import REPO, SHA
 from verdict_manifest import MODULE, module_path
-
-
-def revision_tree(app, revision):
-    """Main tree paths, mirroring merge_proofs.revision_tree without importing the merger."""
-    if not SHA.fullmatch(revision):
-        raise ValueError("Expected a full GitHub revision")
-    commit = app.request("GET", f"{REPO}/git/commits/{revision}")
-    tree_sha = commit["tree"]["sha"]
-    if commit["sha"] != revision or not SHA.fullmatch(tree_sha):
-        raise ValueError("GitHub returned a different merge base")
-    tree = app.request("GET", f"{REPO}/git/trees/{tree_sha}?recursive=1")
-    if tree["sha"] != tree_sha or tree["truncated"]:
-        raise ValueError("GitHub did not return the complete main tree")
-    return {entry["path"]: entry for entry in tree["tree"]}
 
 
 def retired_modules(record):
@@ -80,8 +69,8 @@ def candidates(db):
         }
 
 
-def skip_reason(app, item, tree, merged_jobs):
-    """Local checks first: most retired manifests belong to proofs already published."""
+def local_skip_reason(item, tree, merged_jobs):
+    """Checks that need no GitHub call. Most retired manifests belong to published proofs."""
     if not isinstance(item["gap"], str) or not item["gap"].startswith("L-"):
         return "verdict has no task id"
     module = item["module"]
@@ -89,12 +78,47 @@ def skip_reason(app, item, tree, merged_jobs):
         return "the proof path already exists on main"
     if item["job_id"] in merged_jobs:
         return "this job was already merged"
-    pr = pull_request(app, item["pr"])
-    if pr["state"] != "open":
+    return None
+
+
+def remote_skip_reason(item, state):
+    if state is None:
+        return "GitHub does not list this pull request"
+    if state[0] != "OPEN":
         return "pull request is not open"
-    if pr["head"]["sha"] != item["head"]:
+    if state[1] != item["head"]:
         return "pull request head changed since the accepted run"
     return None
+
+
+def pull_request_states(app, numbers):
+    """(state, head SHA) per pull request, a hundred per GraphQL query."""
+    states = {}
+    ordered = sorted(set(numbers))
+    for start in range(0, len(ordered), 100):
+        chunk = ordered[start:start + 100]
+        fields = "\n".join(
+            f"  pr{number}: pullRequest(number: {number}) {{ number state headRefOid }}"
+            for number in chunk)
+        payload = app.request("POST", "/graphql", {"query": "query {\n" + fields + "\n}"})
+        for value in ((payload or {}).get("data") or {}).values():
+            if value:
+                states[value["number"]] = (value["state"], value["headRefOid"])
+    return states
+
+
+def revision_tree(app, revision):
+    """Main tree paths, mirroring merge_proofs.revision_tree without importing the merger."""
+    if not SHA.fullmatch(revision):
+        raise ValueError("Expected a full GitHub revision")
+    commit = app.request("GET", f"{REPO}/git/commits/{revision}")
+    tree_sha = commit["tree"]["sha"]
+    if commit["sha"] != revision or not SHA.fullmatch(tree_sha):
+        raise ValueError("GitHub returned a different merge base")
+    tree = app.request("GET", f"{REPO}/git/trees/{tree_sha}?recursive=1")
+    if tree["sha"] != tree_sha or tree["truncated"]:
+        raise ValueError("GitHub did not return the complete main tree")
+    return {entry["path"]: entry for entry in tree["tree"]}
 
 
 def main():
@@ -113,23 +137,32 @@ def main():
     main_sha = app.request("GET", f"{REPO}/git/ref/heads/main")["object"]["sha"]
     tree = revision_tree(app, main_sha)
 
-    planned, skipped = [], []
+    planned, skipped, pending = [], [], []
     with closing(sqlite3.connect(args.database, timeout=15)) as db:
         initialize(db)
-        only = set(args.only_pr)
         # proof_merges records every attempt; only state='merged' means the proof is published.
         merged_jobs = {row[0] for row in db.execute(
             "SELECT job_id FROM proof_merges WHERE state='merged'")} if db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='proof_merges'").fetchone() else set()
+        only = set(args.only_pr)
         for item in candidates(db):
             if only and item["pr"] not in only:
                 continue
-            reason = skip_reason(app, item, tree, merged_jobs)
+            reason = local_skip_reason(item, tree, merged_jobs)
+            if reason:
+                skipped.append({**item, "skip": reason})
+            else:
+                pending.append(item)
+
+        states = pull_request_states(app, [item["pr"] for item in pending])
+        for item in pending:
+            reason = remote_skip_reason(item, states.get(item["pr"]))
             if reason:
                 skipped.append({**item, "skip": reason})
                 continue
             item["trigger"] = f"baseline-replay:{item['run_id']}:{item['gap']}"
             planned.append(item)
+
         if args.enqueue:
             with db:
                 for item in planned:
