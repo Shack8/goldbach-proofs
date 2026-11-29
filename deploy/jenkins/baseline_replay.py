@@ -1,0 +1,143 @@
+"""Plan and queue baseline replays for accepted verdicts that name retired modules.
+
+A trusted-baseline change (for example the namespace migration that retired `PEqualNP.*`)
+leaves finished ACCEPTED verdicts whose dependency manifest no longer resolves on main, so
+`merge_proofs.py` can never merge them. The manifest is only refreshed by a new verification
+run against the current baseline.
+
+Run this on the CI host, against the routed-jobs database:
+
+    python3 baseline_replay.py --database /opt/goldbach-ci/jobs.sqlite3 \
+        --github-key /etc/goldbach-ci/github-app.pem --plan-out /tmp/replay-plan.jsonl
+
+Without `--enqueue` it only writes the plan. With `--enqueue` it queues one authoritative job
+per planned head, using the `baseline-replay:<finished run>:<gap>` trigger that
+`formal_proof.judge` understands.
+
+The desk authorizes a replayed run only when its finished run is listed in
+`goldbach_baseline_replays`, so feed the same plan to `deploy/allow_baseline_replay.py` on
+the desk host before the queued jobs reach the runner.
+"""
+
+import argparse
+import json
+import sqlite3
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+
+from event_jobs import initialize
+from github_app import GitHubApp
+from github_revision import REPO, SHA, pull_request
+from verdict_manifest import MODULE, module_path
+
+
+def revision_tree(app, revision):
+    """Main tree paths, mirroring merge_proofs.revision_tree without importing the merger."""
+    if not SHA.fullmatch(revision):
+        raise ValueError("Expected a full GitHub revision")
+    commit = app.request("GET", f"{REPO}/git/commits/{revision}")
+    tree_sha = commit["tree"]["sha"]
+    if commit["sha"] != revision or not SHA.fullmatch(tree_sha):
+        raise ValueError("GitHub returned a different merge base")
+    tree = app.request("GET", f"{REPO}/git/trees/{tree_sha}?recursive=1")
+    if tree["sha"] != tree_sha or tree["truncated"]:
+        raise ValueError("GitHub did not return the complete main tree")
+    return {entry["path"]: entry for entry in tree["tree"]}
+
+
+def retired_modules(record):
+    """Modules the current manifest grammar rejects, i.e. dependencies that no longer resolve."""
+    manifest = record.get("manifest") or {}
+    entries = list(manifest.get("rests_on") or []) + list(manifest.get("defs") or [])
+    names = {entry.get("module") for entry in entries if isinstance(entry, dict)}
+    return sorted(name for name in names
+                  if isinstance(name, str) and not MODULE.fullmatch(name))
+
+
+def candidates(db):
+    """Every delivered ACCEPTED verdict whose manifest still names retired modules."""
+    rows = db.execute("""
+        SELECT j.id, j.sha, j.pr, r.run_id, o.payload
+        FROM ci_jobs j JOIN desk_runs r ON r.job_id = j.id
+        JOIN desk_outbox o ON o.run = r.run_id AND o.attempt = 1
+        WHERE j.kind = 'authoritative' AND j.pr > 0 ORDER BY j.id
+    """)
+    for job_id, sha, pr, run_id, payload in rows:
+        record = json.loads(payload)
+        stale = retired_modules(record)
+        if record.get("verdict") != "ACCEPTED" or not stale:
+            continue
+        yield {
+            "job_id": job_id,
+            "pr": pr,
+            "head": sha,
+            "run_id": run_id,
+            "gap": record.get("lemma_id"),
+            "kind": record.get("kind", "prove"),
+            "module": record.get("module"),
+            "retired": stale,
+        }
+
+
+def skip_reason(app, item, tree):
+    if not isinstance(item["gap"], str) or not item["gap"].startswith("L-"):
+        return "verdict has no task id"
+    pr = pull_request(app, item["pr"])
+    if pr["state"] != "open":
+        return "pull request is not open"
+    if pr["head"]["sha"] != item["head"]:
+        return "pull request head changed since the accepted run"
+    module = item["module"]
+    if isinstance(module, str) and module and "lean/" + module_path(module) in tree:
+        return "the proof path already exists on main"
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--database", required=True, type=Path)
+    parser.add_argument("--github-key", required=True, type=Path)
+    parser.add_argument("--plan-out", type=Path)
+    parser.add_argument("--enqueue", action="store_true",
+                        help="queue one authoritative replay job per planned head")
+    args = parser.parse_args()
+
+    app = GitHubApp(str(args.github_key))
+    main_sha = app.request("GET", f"{REPO}/git/ref/heads/main")["object"]["sha"]
+    tree = revision_tree(app, main_sha)
+
+    planned, skipped = [], []
+    with closing(sqlite3.connect(args.database, timeout=15)) as db:
+        initialize(db)
+        for item in candidates(db):
+            reason = skip_reason(app, item, tree)
+            if reason:
+                skipped.append({**item, "skip": reason})
+                continue
+            item["trigger"] = f"baseline-replay:{item['run_id']}:{item['gap']}"
+            planned.append(item)
+        if args.enqueue:
+            with db:
+                for item in planned:
+                    db.execute("""INSERT OR IGNORE INTO ci_jobs
+                                  (kind, sha, pr, trigger, source_delivery)
+                                  VALUES ('authoritative', ?, ?, ?, ?)""",
+                               (item["head"], item["pr"], item["trigger"],
+                                f"baseline-replay:{item['run_id']}"))
+
+    if args.plan_out:
+        args.plan_out.write_text(
+            "".join(json.dumps(item, sort_keys=True) + "\n" for item in planned), encoding="utf-8")
+
+    print(json.dumps({
+        "planned": len(planned),
+        "enqueued": len(planned) if args.enqueue else 0,
+        "skipped": len(skipped),
+        "skip_reasons": dict(Counter(item["skip"] for item in skipped)),
+    }, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

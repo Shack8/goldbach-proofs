@@ -1107,6 +1107,13 @@ class Desk:
                     run_id INTEGER PRIMARY KEY, at INTEGER NOT NULL, gap TEXT NOT NULL,
                     handle TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS goldbach_baseline_replays (
+                    run_id INTEGER PRIMARY KEY,
+                    at INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    used_at INTEGER,
+                    used_run INTEGER
+                );
                 CREATE TABLE IF NOT EXISTS goldbach_leases (
                     token_hash TEXT PRIMARY KEY,
                     gap TEXT NOT NULL,
@@ -2150,24 +2157,35 @@ class Desk:
                 return error(409, "no_matching_submission")
             if self.ban_status(lease["github_uid"], handle, now) is not None:
                 return error(409, "account_banned")
+            # A maintainer may list a finished run for one baseline replay: the trusted
+            # baseline changed, so its recorded dependency manifest can no longer be merged.
+            replay = lease["run_id"] is not None and conn.execute(
+                "SELECT 1 FROM goldbach_baseline_replays WHERE run_id=? AND used_at IS NULL",
+                (lease["run_id"],)
+            ).fetchone() is not None
             if lease["run_id"] == run_id and lease["expires_at"] > now and lease["finished_at"] is None:
                 return 200, {"authorized": True}
             retry = lease["run_id"] is not None and run_id > lease["run_id"] and conn.execute(
                 "SELECT 1 FROM goldbach_check_failures WHERE run_id=?", (lease["run_id"],)
             ).fetchone() is not None
-            if not retry and (lease["run_id"] is not None or lease["expires_at"] <= now):
+            if not (retry or replay) and (lease["run_id"] is not None or lease["expires_at"] <= now):
                 return error(409, "submission_unavailable")
-            if gap in self.resolved_gaps(conn):
+            if not replay and gap in self.resolved_gaps(conn):
                 return error(409, "gap_already_proved")
             if conn.execute("SELECT 1 FROM goldbach_leases WHERE run_id = ?", (run_id,)).fetchone():
                 return error(409, "run_already_authorized")
-            if conn.execute("""
+            if not replay and conn.execute("""
                 SELECT 1 FROM goldbach_leases WHERE pr = ? AND head = ? AND run_id IS NOT NULL
                   AND NOT EXISTS (SELECT 1 FROM goldbach_check_failures f WHERE f.run_id=goldbach_leases.run_id)
             """, (pr, head)).fetchone():
                 return error(409, "head_already_authorized")
 
             if not dry_run:
+                if replay:
+                    conn.execute("""
+                        UPDATE goldbach_baseline_replays SET used_at = ?, used_run = ?
+                        WHERE run_id = ? AND used_at IS NULL
+                    """, (now, run_id, lease["run_id"]))
                 conn.execute("""
                     UPDATE goldbach_leases SET run_id = ?, checking_at = ?, expires_at = ?, finished_at = NULL, verdict = NULL
                     WHERE token_hash = ?

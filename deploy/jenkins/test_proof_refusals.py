@@ -282,3 +282,68 @@ class ProofRefusalTests(unittest.TestCase):
             self.assertIn("task desk refused", check["summary"])
             self.assertIn("gap_already_proved", check["summary"])
             outbox.close()
+
+    def replay_job(self, jobs, work, sha, trigger):
+        jobs.execute("INSERT INTO ci_jobs VALUES (?, 'authoritative', ?, 99, ?)", (9, sha, trigger))
+        (work / "gap.id").write_text("L-goldbach-test")
+        (work / "statement.txt").write_bytes(b"True")
+        (work / "task.kind").write_text("prove")
+        (work / "pr.module").write_text("Conjectures.Goldbach.Test")
+        (work / "pr.json").write_text(json.dumps({"base": {
+            "sha": "b" * 40, "ref": "main",
+            "repo": {"full_name": "CGandGameEngineLearner/goldbach-proofs"}}}))
+
+    def test_baseline_replay_trigger_needs_no_author_comment(self):
+        from contextlib import closing
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as jobs:
+            jobs.executescript("""
+                CREATE TABLE ci_jobs (id INTEGER PRIMARY KEY, kind, sha, pr, trigger);
+                CREATE TABLE desk_runs (job_id INTEGER PRIMARY KEY, run_id INTEGER UNIQUE NOT NULL);
+            """)
+            work = Path(directory)
+            sha = "a" * 40
+            self.replay_job(jobs, work, sha, "baseline-replay:101:L-goldbach-test")
+            app = Mock()
+            pr_doc = {"state": "open", "head": {"sha": sha}, "user": {"login": "alice"},
+                      "base": {"sha": "b" * 40, "ref": "main",
+                               "repo": {"full_name": "CGandGameEngineLearner/goldbach-proofs"}}}
+            manifest = {"rests_on": [{"module": "Conjectures.Goldbach.Test", "sha256": "f" * 64}],
+                        "defs": []}
+            with patch("formal_proof.pull_request", return_value=pr_doc), \
+                 patch("formal_proof.precheck") as pre, \
+                 patch("formal_proof.authorize") as auth, \
+                 patch("formal_proof.prepare", return_value=work / "proof.lean"), \
+                 patch("formal_proof.verify", return_value=manifest):
+                run_id = judge(jobs, app, 9, work, work, work, work,
+                               desk_url="https://desk.example", secret=b"secret")
+            # No GitHub comment is read for a maintainer replay.
+            app.request.assert_not_called()
+            self.assertEqual(pre.call_args.kwargs["gap"], "L-goldbach-test")
+            self.assertEqual(pre.call_args.kwargs["handle"], "alice")
+            self.assertEqual(auth.call_args.kwargs["gap"], "L-goldbach-test")
+            record = json.loads(jobs.execute(
+                "SELECT payload FROM desk_outbox WHERE run=? AND attempt=1", (run_id,)).fetchone()[0])
+            self.assertEqual((record["verdict"], record["head_sha"]), ("ACCEPTED", sha))
+
+    def test_baseline_replay_refuses_a_different_prepared_task(self):
+        from contextlib import closing
+        from github_revision import StaleDelivery
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as jobs:
+            jobs.executescript("""
+                CREATE TABLE ci_jobs (id INTEGER PRIMARY KEY, kind, sha, pr, trigger);
+                CREATE TABLE desk_runs (job_id INTEGER PRIMARY KEY, run_id INTEGER UNIQUE NOT NULL);
+            """)
+            work = Path(directory)
+            sha = "a" * 40
+            self.replay_job(jobs, work, sha, "baseline-replay:101:L-goldbach-other")
+            app = Mock()
+            pr_doc = {"state": "open", "head": {"sha": sha}, "user": {"login": "alice"}}
+            with patch("formal_proof.pull_request", return_value=pr_doc), \
+                 patch("formal_proof.precheck"), \
+                 patch("formal_proof.prepare", return_value=work / "proof.lean"), \
+                 patch("formal_proof.authorize") as auth, \
+                 patch("formal_proof.verify"):
+                with self.assertRaisesRegex(StaleDelivery, "differs from the replayed task"):
+                    judge(jobs, app, 9, work, work, work, work,
+                          desk_url="https://desk.example", secret=b"secret")
+            auth.assert_not_called()

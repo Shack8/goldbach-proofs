@@ -669,5 +669,74 @@ class DeskTests(unittest.TestCase):
         )
 
 
+    def allow_replay(self, run_id, reason="namespace migration"):
+        with self.desk.transaction(write=True) as conn:
+            conn.execute("""INSERT INTO goldbach_baseline_replays (run_id, at, reason)
+                            VALUES (?, ?, ?)""", (run_id, START, reason))
+
+    def lease(self, pr=8, head="a" * 40):
+        with self.desk.transaction() as conn:
+            return conn.execute("SELECT * FROM goldbach_leases WHERE pr=? AND head=?",
+                                (pr, head)).fetchone()
+
+    def test_baseline_replay_authorizes_a_finished_accepted_head_exactly_once(self):
+        token = self.claim(handle="Alice")
+        self.assertEqual(self.submit(token)[0], 200)
+        self.assertEqual(self.request("authorize", self.authorization(), sign=True)[0], 200)
+        self.record(102, GAPS[0]["id"], "ACCEPTED")
+
+        # Without a listed run the finished head stays closed, even for its own author.
+        self.assertEqual(self.request("authorize", self.authorization(run_id=103), sign=True),
+                         (409, {"error": "submission_unavailable"}))
+
+        self.allow_replay(102)
+        # A dry run reports eligibility without consuming the single replay.
+        dry = self.authorization(run_id=103) | {"dry_run": True}
+        self.assertEqual(self.request("authorize", dry, sign=True), (200, {"authorized": True}))
+        with self.desk.transaction() as conn:
+            row = conn.execute("SELECT used_at, used_run FROM goldbach_baseline_replays WHERE run_id=102").fetchone()
+        self.assertEqual((row["used_at"], row["used_run"]), (None, None))
+
+        self.assertEqual(self.request("authorize", self.authorization(run_id=103), sign=True),
+                         (200, {"authorized": True}))
+        replayed = self.lease()
+        self.assertEqual((replayed["run_id"], replayed["verdict"], replayed["finished_at"]),
+                         (103, None, None))
+        with self.desk.transaction() as conn:
+            row = conn.execute("SELECT used_at, used_run FROM goldbach_baseline_replays WHERE run_id=102").fetchone()
+        self.assertEqual((row["used_at"], row["used_run"]), (START, 103))
+
+        # The listing is spent: the same head cannot be authorized a third time.
+        self.assertEqual(self.request("authorize", self.authorization(run_id=104), sign=True),
+                         (409, {"error": "submission_unavailable"}))
+
+    def test_rejected_baseline_replay_cannot_erase_recorded_credit(self):
+        token = self.claim(handle="Alice")
+        self.assertEqual(self.submit(token)[0], 200)
+        self.assertEqual(self.request("authorize", self.authorization(), sign=True)[0], 200)
+        self.record(102, GAPS[0]["id"], "ACCEPTED")
+        self.assertEqual(self.desk.progress()[0], 1)
+
+        self.allow_replay(102)
+        self.assertEqual(self.request("authorize", self.authorization(run_id=103), sign=True)[0], 200)
+        self.record(103, GAPS[0]["id"], "REJECTED")
+        # The earlier ACCEPTED verdict still proves the gap.
+        self.assertEqual(self.desk.progress()[0], 1)
+        self.assertEqual(self.lease()["verdict"], "REJECTED")
+
+    def test_unlisted_or_foreign_run_cannot_use_the_replay_path(self):
+        token = self.claim(handle="Alice")
+        self.assertEqual(self.submit(token)[0], 200)
+        self.assertEqual(self.request("authorize", self.authorization(), sign=True)[0], 200)
+        self.record(102, GAPS[0]["id"], "ACCEPTED")
+        self.allow_replay(999)  # a run that is not this head's finished run
+
+        self.assertEqual(self.request("authorize", self.authorization(run_id=103), sign=True),
+                         (409, {"error": "submission_unavailable"}))
+        with self.desk.transaction() as conn:
+            row = conn.execute("SELECT used_at FROM goldbach_baseline_replays WHERE run_id=999").fetchone()
+        self.assertIsNone(row["used_at"])
+
+
 if __name__ == "__main__":
     unittest.main()

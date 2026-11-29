@@ -24,6 +24,9 @@ from verify_proof import ProofRejected, classify_kproof_rejection, verify
 
 COMMENT_COMMAND = re.compile(r"/goldbach-check (L-[a-z0-9]+(?:-[a-z0-9]+)*)")
 BUNDLE_TRIGGER = re.compile(r"bundle:(?:fast|slow):([0-9a-f]{40})")
+# A maintainer queues this trigger after a trusted-baseline change. The desk still has to
+# list the finished run in goldbach_baseline_replays before it authorizes the new run.
+BASELINE_REPLAY = re.compile(r"baseline-replay:(\d+):(L-[a-z0-9]+(?:-[a-z0-9]+)*)")
 BYPASSED_GUARD_PATTERNS = (
     re.compile(r'^line \d+: ".*" is not allowed in a proof file\b'),
     re.compile(r'^line \d+: the word "import" after the import lines\b'),
@@ -245,12 +248,12 @@ def judge(db, app, job_id, work, base, toolchain, ownership_check, *, desk_url, 
             on_container=on_container, cancelled=cancelled,
         )
 
-    if not trigger.isascii() or not trigger.isdecimal() or int(trigger) < 1:
+    replay_match = BASELINE_REPLAY.fullmatch(trigger or "")
+    if replay_match is None and (not trigger.isascii() or not trigger.isdecimal() or int(trigger) < 1):
         raise ValueError("Expected a GitHub comment ID")
 
     comment = None
     if app is not None and desk_url:
-        comment = app.request("GET", f"{REPO}/issues/comments/{trigger}")
         initial_pull = pull_request(app, pr)
         if initial_pull["state"] == "open" and initial_pull["head"]["sha"] != head:
             if on_revision is not None:
@@ -259,17 +262,22 @@ def judge(db, app, job_id, work, base, toolchain, ownership_check, *, desk_url, 
         if initial_pull["state"] != "open":
             raise StaleDelivery("The PR revision changed before desk authorization")
         initial_handle = initial_pull["user"]["login"]
-        command_match = COMMENT_COMMAND.fullmatch((comment.get("body") or "").strip())
-        if (comment["issue_url"] != f"https://api.github.com{REPO}/issues/{pr}"
-                or comment["user"]["type"] != "User"
-                or comment["user"]["login"].casefold() != initial_handle.casefold()
-                or command_match is None):
-            raise StaleDelivery("The PR author did not authorize this proof and gap")
+        if replay_match is not None:
+            command_gap = replay_match.group(2)
+        else:
+            comment = app.request("GET", f"{REPO}/issues/comments/{trigger}")
+            command_match = COMMENT_COMMAND.fullmatch((comment.get("body") or "").strip())
+            if (comment["issue_url"] != f"https://api.github.com{REPO}/issues/{pr}"
+                    or comment["user"]["type"] != "User"
+                    or comment["user"]["login"].casefold() != initial_handle.casefold()
+                    or command_match is None):
+                raise StaleDelivery("The PR author did not authorize this proof and gap")
+            command_gap = command_match.group(1)
         if on_revision is not None:
             on_revision(pr, head)
         try:
             precheck(desk_url, secret, pr=pr, head=head, handle=initial_handle,
-                     gap=command_match.group(1), run_id=run_id)
+                     gap=command_gap, run_id=run_id)
         except DeskRefused as error:
             reason = f"Task desk refused authorization: {error}"
             record_refusal(db, job_id, reason)
@@ -281,9 +289,11 @@ def judge(db, app, job_id, work, base, toolchain, ownership_check, *, desk_url, 
         record_refusal(db, job_id, str(error))
         raise
     gap = (work / "gap.id").read_text().strip()
+    if replay_match is not None and gap != replay_match.group(2):
+        raise StaleDelivery("The prepared task differs from the replayed task")
     statement = (work / "statement.txt").read_bytes()
     prepared_base = json.loads((work / "pr.json").read_text(encoding="utf-8"))["base"]
-    if comment is None:
+    if comment is None and replay_match is None:
         comment = app.request("GET", f"{REPO}/issues/comments/{trigger}")
     pull = pull_request(app, pr)
     current_base = pull["base"]
@@ -294,7 +304,7 @@ def judge(db, app, job_id, work, base, toolchain, ownership_check, *, desk_url, 
             on_revision(pr, pull["head"]["sha"])
         raise StaleDelivery("The PR revision changed before desk authorization")
     handle = pull["user"]["login"]
-    if (comment["issue_url"] != f"https://api.github.com{REPO}/issues/{pr}"
+    if replay_match is None and (comment["issue_url"] != f"https://api.github.com{REPO}/issues/{pr}"
             or comment["user"]["type"] != "User"
             or comment["user"]["login"].casefold() != handle.casefold()
             or comment["body"].strip() != f"/goldbach-check {gap}"):
