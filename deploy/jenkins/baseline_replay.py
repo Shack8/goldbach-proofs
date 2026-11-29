@@ -93,15 +93,23 @@ def remote_skip_reason(item, state):
 
 def pull_request_states(app, numbers):
     """(state, head SHA) per pull request, a hundred per GraphQL query."""
+    _, owner, name = REPO.strip("/").split("/")
+    repository = (owner, name)
     states = {}
     ordered = sorted(set(numbers))
     for start in range(0, len(ordered), 100):
         chunk = ordered[start:start + 100]
         fields = "\n".join(
-            f"  pr{number}: pullRequest(number: {number}) {{ number state headRefOid }}"
+            f"    pr{number}: pullRequest(number: {number}) {{ number state headRefOid }}"
             for number in chunk)
-        payload = app.request("POST", "/graphql", {"query": "query {\n" + fields + "\n}"})
-        for value in ((payload or {}).get("data") or {}).values():
+        query = ('query {\n  repository(owner: "%s", name: "%s") {\n' % repository
+                 + fields + "\n  }\n}")
+        payload = app.request("POST", "/graphql", {"query": query})
+        if not isinstance(payload, dict) or payload.get("errors"):
+            raise ValueError("GitHub GraphQL reported errors: "
+                             + json.dumps((payload or {}).get("errors"))[:400])
+        data = (payload.get("data") or {}).get("repository") or {}
+        for value in data.values():
             if value:
                 states[value["number"]] = (value["state"], value["headRefOid"])
     return states
