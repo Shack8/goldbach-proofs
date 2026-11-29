@@ -100,6 +100,8 @@ def main():
     parser.add_argument("--database", required=True, type=Path)
     parser.add_argument("--github-key", required=True, type=Path)
     parser.add_argument("--plan-out", type=Path)
+    parser.add_argument("--only-pr", type=int, action="append", default=[],
+                        help="restrict the plan and the queue to these pull requests")
     parser.add_argument("--enqueue", action="store_true",
                         help="queue one authoritative replay job per planned head")
     args = parser.parse_args()
@@ -111,7 +113,10 @@ def main():
     planned, skipped = [], []
     with closing(sqlite3.connect(args.database, timeout=15)) as db:
         initialize(db)
+        only = set(args.only_pr)
         for item in candidates(db):
+            if only and item["pr"] not in only:
+                continue
             reason = skip_reason(app, item, tree)
             if reason:
                 skipped.append({**item, "skip": reason})
