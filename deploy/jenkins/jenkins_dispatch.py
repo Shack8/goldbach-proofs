@@ -13,16 +13,21 @@ def initialize(db):
 
 TOTAL_AUTHORITATIVE_SLOTS = 12
 FAST_TRACK_RESERVE = 4
-MIN_SLOW_AUTHORITATIVE_INFLIGHT = 2
 MAX_SLOW_AUTHORITATIVE_INFLIGHT = TOTAL_AUTHORITATIVE_SLOTS - FAST_TRACK_RESERVE
 
 
 def slow_authoritative_cap(fast_inflight):
-    """Borrow idle slots for slow jobs while reserving FAST_TRACK_RESERVE slots for Fast-Track bursts."""
-    return min(
-        max(MIN_SLOW_AUTHORITATIVE_INFLIGHT, TOTAL_AUTHORITATIVE_SLOTS - FAST_TRACK_RESERVE - fast_inflight),
-        max(0, TOTAL_AUTHORITATIVE_SLOTS - fast_inflight),
-    )
+    """Slow jobs fill every slot the fast lane is not using, up to the runner's slow limit.
+
+    The runner admits MAX_SLOW_FORMAL_CHECKS slow checks at once, and the fast lane's
+    reserved slots stay free because slow jobs never exceed TOTAL - FAST_TRACK_RESERVE.
+    """
+    return min(MAX_SLOW_AUTHORITATIVE_INFLIGHT, max(0, TOTAL_AUTHORITATIVE_SLOTS - fast_inflight))
+
+
+def fast_authoritative_cap(slow_inflight):
+    """Fast jobs use their reserved slots first and only then borrow idle slow slots."""
+    return max(FAST_TRACK_RESERVE, TOTAL_AUTHORITATIVE_SLOTS - slow_inflight)
 
 
 def is_fast_bundle(pr, trigger):
@@ -56,6 +61,8 @@ def dispatch(db, client, job_names, prepare=None, *, first_job_id=1):
             continue
         is_fast_auth = kind == "authoritative" and is_fast_bundle(pr, trigger)
         is_slow_auth = kind == "authoritative" and not is_fast_auth
+        if is_fast_auth and fast_inflight >= fast_authoritative_cap(slow_inflight):
+            continue
         if is_slow_auth and slow_inflight >= slow_authoritative_cap(fast_inflight):
             continue
         if prepare is not None and prepare(job_id, kind, sha, pr, name) is False:

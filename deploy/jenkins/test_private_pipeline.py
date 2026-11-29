@@ -122,7 +122,7 @@ class PrivateSubmissionPipelineTests(unittest.TestCase):
 
     def test_fast_track_priority_and_adaptive_slow_cap_in_jenkins_dispatch(self):
         # Verify dynamic slow-pool headroom schedule across fast_inflight = 0..12
-        expected_caps = {0: 8, 1: 7, 2: 6, 3: 5, 4: 4, 5: 3, 6: 2, 7: 2, 8: 2, 9: 2, 10: 2, 11: 1, 12: 0}
+        expected_caps = {0: 8, 1: 8, 2: 8, 3: 8, 4: 8, 5: 7, 6: 6, 7: 5, 8: 4, 9: 3, 10: 2, 11: 1, 12: 0}
         for fast_n, cap in expected_caps.items():
             self.assertEqual(jenkins_dispatch.slow_authoritative_cap(fast_n), cap)
 
@@ -157,9 +157,9 @@ class PrivateSubmissionPipelineTests(unittest.TestCase):
             "authoritative": "goldbach-formal-isolated",
             "authoritative-pr": "goldbach-formal-isolated",
         })
-        self.assertEqual(enqueued_order, [9, 10, 7, 8, 1, 2, 3, 4])
+        self.assertEqual(enqueued_order, [9, 10, 7, 8, 1, 2, 3, 4, 5, 6])
 
-        # Case 2: Under heavy Fast-Track load (6 fast inflight), slow pool automatically shrinks back to 2-slot floor
+        # Case 2: Under heavy Fast-Track load (6 fast inflight), slow jobs still fill every free slot
         db2 = sqlite3.connect(":memory:")
         event_jobs.initialize(db2)
         jenkins_dispatch.initialize(db2)
@@ -186,7 +186,42 @@ class PrivateSubmissionPipelineTests(unittest.TestCase):
             "authoritative": "goldbach-formal-isolated",
             "authoritative-pr": "goldbach-formal-isolated",
         })
-        self.assertEqual(enqueued_heavy, [11, 12])
+        self.assertEqual(enqueued_heavy, [11, 12, 13, 14])
+
+
+    def test_fast_jobs_use_reserved_slots_before_borrowing_slow_capacity(self):
+        self.assertEqual(jenkins_dispatch.fast_authoritative_cap(0), 12)
+        self.assertEqual(jenkins_dispatch.fast_authoritative_cap(2), 10)
+        self.assertEqual(jenkins_dispatch.fast_authoritative_cap(8), 4)
+        self.assertEqual(jenkins_dispatch.fast_authoritative_cap(12), 4)
+
+        db = sqlite3.connect(":memory:")
+        event_jobs.initialize(db)
+        jenkins_dispatch.initialize(db)
+        with db:
+            # Eight slow checks already run: the fast lane keeps only its reserved slots.
+            for idx in range(1, 9):
+                sub = f"{idx:040x}"
+                db.execute(
+                    "INSERT INTO ci_jobs VALUES (?, 'authoritative', ?, ?, ?, ?)",
+                    (idx, sub, 4000 + idx, str(9000 + idx), f"pr:{idx}"),
+                )
+                db.execute(
+                    "INSERT INTO jenkins_dispatches VALUES (?, 'goldbach-formal-isolated', ?, ?, NULL)",
+                    (idx, 200 + idx, 300 + idx),
+                )
+            for idx in range(21, 28):
+                sub = f"{idx:040x}"
+                db.execute(
+                    "INSERT INTO ci_jobs VALUES (?, 'authoritative', ?, 0, ?, ?)",
+                    (idx, sub, f"bundle:fast:{sub}", f"upload:{idx}"),
+                )
+        enqueued = []
+        client = MagicMock()
+        client.enqueue.side_effect = lambda name, params: (
+            enqueued.append(params["CI_JOB_ID"]) or (700 + params["CI_JOB_ID"]))
+        jenkins_dispatch.dispatch(db, client, {"authoritative": "goldbach-formal-isolated"})
+        self.assertEqual(enqueued, [21, 22, 23, 24])
 
     def test_two_stage_formal_judge_kproof_short_circuit_and_moderation(self):
         with tempfile.TemporaryDirectory() as folder:
