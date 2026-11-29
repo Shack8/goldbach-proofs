@@ -117,8 +117,9 @@ def main():
     with closing(sqlite3.connect(args.database, timeout=15)) as db:
         initialize(db)
         only = set(args.only_pr)
+        # proof_merges records every attempt; only state='merged' means the proof is published.
         merged_jobs = {row[0] for row in db.execute(
-            "SELECT job_id FROM proof_merges")} if db.execute(
+            "SELECT job_id FROM proof_merges WHERE state='merged'")} if db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='proof_merges'").fetchone() else set()
         for item in candidates(db):
             if only and item["pr"] not in only:
