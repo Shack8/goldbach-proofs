@@ -80,17 +80,20 @@ def candidates(db):
         }
 
 
-def skip_reason(app, item, tree):
+def skip_reason(app, item, tree, merged_jobs):
+    """Local checks first: most retired manifests belong to proofs already published."""
     if not isinstance(item["gap"], str) or not item["gap"].startswith("L-"):
         return "verdict has no task id"
+    module = item["module"]
+    if isinstance(module, str) and module and "lean/" + module_path(module) in tree:
+        return "the proof path already exists on main"
+    if item["job_id"] in merged_jobs:
+        return "this job was already merged"
     pr = pull_request(app, item["pr"])
     if pr["state"] != "open":
         return "pull request is not open"
     if pr["head"]["sha"] != item["head"]:
         return "pull request head changed since the accepted run"
-    module = item["module"]
-    if isinstance(module, str) and module and "lean/" + module_path(module) in tree:
-        return "the proof path already exists on main"
     return None
 
 
@@ -114,10 +117,13 @@ def main():
     with closing(sqlite3.connect(args.database, timeout=15)) as db:
         initialize(db)
         only = set(args.only_pr)
+        merged_jobs = {row[0] for row in db.execute(
+            "SELECT job_id FROM proof_merges")} if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='proof_merges'").fetchone() else set()
         for item in candidates(db):
             if only and item["pr"] not in only:
                 continue
-            reason = skip_reason(app, item, tree)
+            reason = skip_reason(app, item, tree, merged_jobs)
             if reason:
                 skipped.append({**item, "skip": reason})
                 continue
