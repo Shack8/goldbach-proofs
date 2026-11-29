@@ -49,12 +49,20 @@ cd "${WORK}/lean"
 lake env lean --version
 lake exe cache get
 
-echo "== 5/5 编译基础库自检 =="
-lake build ResearchSupport
+echo "== 5/5 环境自检（工具链 + Mathlib 缓存 + 仓库基础模块）=="
+# 注意：不要用 `lake build ResearchSupport` 作就绪门槛——该目标会连带编译上游
+# ResearchSupport/GRHSource/**（生产已暂时关闭 GRH 核验，这批模块在 main 上已知编译失败）。
+# 普通题目文件不 import GRHSource，因此这里只验证真正需要的三件事：
+lake build ResearchSupport.Defs
+probe="$(mktemp /tmp/goldbach-lean-probe-XXXXXX.lean)"
+trap 'rm -f "${probe}"' EXIT
+printf 'import Mathlib\nimport ResearchSupport.Defs\n\n#check Nat.add_comm\n' > "${probe}"
+lake env lean "${probe}"
 {
   echo "lean=$(lake env lean --version 2>&1 | head -1)"
   echo "mathlib_commit=fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
-  echo "research_support_build=ok"
+  echo "mathlib_cache=ok"
+  echo "research_support_defs=ok"
   echo "ready_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "${WORK}/.codespace-ready.txt"
 echo
