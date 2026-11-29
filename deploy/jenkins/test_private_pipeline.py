@@ -223,6 +223,49 @@ class PrivateSubmissionPipelineTests(unittest.TestCase):
         jenkins_dispatch.dispatch(db, client, {"authoritative": "goldbach-formal-isolated"})
         self.assertEqual(enqueued, [21, 22, 23, 24])
 
+
+    def test_temporary_backlog_slots_only_serve_pull_requests(self):
+        with patch.object(jenkins_dispatch, "PR_BACKLOG_SLOTS", 2):
+            self.assertEqual(jenkins_dispatch.pr_backlog_cap(0, 0), 10)
+            self.assertEqual(jenkins_dispatch.pr_backlog_cap(7, 5), 7)
+            self.assertEqual(jenkins_dispatch.pr_backlog_cap(12, 0), 2)
+
+            db = sqlite3.connect(":memory:")
+            event_jobs.initialize(db)
+            jenkins_dispatch.initialize(db)
+            with db:
+                for idx in range(1, 6):
+                    sub = f"{idx:040x}"
+                    db.execute(
+                        "INSERT INTO ci_jobs VALUES (?, 'authoritative', ?, 0, ?, ?)",
+                        (idx, sub, f"bundle:slow:{sub}", f"upload:{idx}"),
+                    )
+                    db.execute(
+                        "INSERT INTO jenkins_dispatches VALUES (?, 'goldbach-formal-isolated', ?, ?, NULL)",
+                        (idx, 200 + idx, 300 + idx),
+                    )
+                for idx in range(21, 26):
+                    sub = f"{idx:040x}"
+                    db.execute(
+                        "INSERT INTO ci_jobs VALUES (?, 'authoritative', ?, 0, ?, ?)",
+                        (idx, sub, f"bundle:slow:{sub}", f"upload:{idx}"),
+                    )
+                for idx in range(31, 36):
+                    db.execute(
+                        "INSERT INTO ci_jobs VALUES (?, 'authoritative', ?, ?, ?, ?)",
+                        (idx, f"{idx:040x}", 6000 + idx, str(9000 + idx), f"pr:{idx}"),
+                    )
+            enqueued = []
+            client = MagicMock()
+            client.enqueue.side_effect = lambda name, params: (
+                enqueued.append(params["CI_JOB_ID"]) or (800 + params["CI_JOB_ID"]))
+            jenkins_dispatch.dispatch(db, client, {
+                "authoritative": "goldbach-formal-isolated",
+                "authoritative-pr": "goldbach-formal-isolated",
+            })
+            # Bundles stop at the normal slow cap of 8; the two temporary slots go to pull requests.
+            self.assertEqual(enqueued, [21, 22, 23, 31, 32])
+
     def test_two_stage_formal_judge_kproof_short_circuit_and_moderation(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
